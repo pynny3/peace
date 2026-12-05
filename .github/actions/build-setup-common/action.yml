@@ -1,0 +1,17 @@
+name: Common Go build setup
+description: Set up the Go version declared by the repository and enable module caching.
+
+inputs:
+  go-version-file:
+    description: Path to the file that declares the Go version.
+    required: false
+    default: go.mod
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: ${{ inputs.go-version-file }}
+        cache: true

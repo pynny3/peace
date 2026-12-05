@@ -2,11 +2,12 @@
 
 **Status:** Core specification for the current Go implementation  
 **Version:** 0.2  
-**Last updated:** 2026-11-09
+**Last updated:** 2026-11-30
 
 This document defines the language core that is currently represented by the Go
 implementation in [peace.go](peace.go), [lexer/lexer.go](lexer/lexer.go),
-[parser/parser.go](parser/parser.go), and [evaluator.go](evaluator.go).
+[parser/parser.go](parser/parser.go), and
+[evaluator/evaluator.go](evaluator/evaluator.go).
 
 The older Lisp sketches and experiments have been archived under
 [archive/lisp](archive/lisp) and are not the source of truth for the language
@@ -22,8 +23,9 @@ integer language for:
 - printing values
 - basic runtime type validation
 
-The implemented core intentionally excludes functions, control flow, strings,
-scopes, concurrency, and cryptographic features.
+The implemented core intentionally excludes general functions, control flow,
+scopes, and concurrency. The line-oriented interpreter additionally supports
+the limited string and cryptographic expressions described in section 5.8.
 
 ## 2. Source Model
 
@@ -111,7 +113,8 @@ is optional. If present, the assigned value must be an integer. If the runtime
 value is not an integer, assignment fails with an error and the environment is
 left unchanged.
 
-The current implementation recognizes only `integer` as a valid type name.
+The lexer/parser AST implementation recognizes only `integer`; the line-oriented
+interpreter also accepts `string` annotations for string values.
 
 ### 5.4 Printing
 
@@ -128,8 +131,10 @@ evaluates `expr` and writes its value to standard output followed by a newline.
 The currently implemented expression forms are:
 
 - integer literal
+- string literal in the line-oriented interpreter
 - variable reference
 - binary arithmetic: `(+ left right)`, `(- left right)`, `(* left right)`, `(/ left right)`
+- `encrypt(string)` and `decrypt(string)` in the line-oriented interpreter
 
 Examples:
 
@@ -140,6 +145,8 @@ x
 (- x 3)
 (* x 2)
 (/ x 4)
+"plain text"
+encrypt("plain text")
 ```
 
 ### 5.6 Reassignment
@@ -161,6 +168,28 @@ This evaluates to `20`.
 
 Evaluation occurs from left to right within each binary expression, and
 statements execute in source order.
+
+### 5.8 Cryptographic Expressions
+
+The line-oriented interpreter supports `encrypt(value)` and
+`decrypt(value)`. Each function requires a string argument and returns a
+string; other argument types fail before the cryptographic operation is
+performed. Both functions require a 32-byte AES-256 key supplied outside the
+Peace source. `NewInterpreterWithKey` accepts key bytes directly, and the CLI
+reads standard-base64 key material from `PEACE_ENCRYPTION_KEY`. The underlying
+cryptographic API is in the importable `peace/crypt` package.
+
+Encryption uses AES-256-GCM with a fresh nonce from the system random source.
+The versioned `peace:v1:` ciphertext includes the nonce and authenticated
+ciphertext. Decryption rejects unsupported formats, malformed data, wrong keys,
+and tampering. `GenerateKey` produces a random 32-byte key. Do not use
+human-readable passwords as keys or commit keys or plaintext to source control.
+Environment variables may be exposed by process or deployment tooling;
+production deployments should use an appropriate secret-management mechanism.
+Decrypted values are available in process memory.
+
+These are runtime interpreter operations. Peace does not currently generate
+Go source or offer compile-time encryption.
 
 ## 6. Errors
 
@@ -184,13 +213,13 @@ core and are not part of the implemented semantics:
 
 - local scopes
 - function definitions
-- strings
+- strings in the lexer/parser AST
 - booleans
 - comparison operators
 - loops
 - imports
 - modules
-- cryptographic primitives
+- general cryptographic primitives beyond the interpreter's AES-GCM expressions
 - editor integration
 - automatic code generation to Go
 
@@ -203,11 +232,11 @@ stable.
 | --- | --- |
 | Lexical analysis | Implemented in Go |
 | Parsing | Implemented for the current core grammar |
-| Evaluation | Implemented for integers, variables, and addition |
-| Type annotation | Implemented for `: type integer` |
+| Evaluation | Implemented for integer/string values, variables, arithmetic, and encryption expressions |
+| Type annotation | Implemented for `: type integer` and line-interpreter `: type string` |
 | Program execution | Implemented through the Go interpreter |
 | Lisp experiments | Experimental only |
-| Cryptography | Not implemented |
+| Cryptography | AES-256-GCM expressions in the line-oriented interpreter |
 | Editor integration | Not implemented |
 
 This specification reflects the language as currently implemented by the Go

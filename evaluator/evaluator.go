@@ -1,5 +1,5 @@
 // evaluator.go
-package main
+package evaluator
 
 import "fmt"
 

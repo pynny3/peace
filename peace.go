@@ -2,12 +2,16 @@ package main
 
 import (
 	"bufio"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"os"
+	"strconv"
 	"strings"
+
+	"peace/crypt"
 )
 
 // SetqSafeValue represents a type-safe variable with optional encryption
@@ -100,12 +104,25 @@ func Demo() {
 
 // Interpreter evaluates Peace statements in a persistent environment.
 type Interpreter struct {
-	environment map[string]*big.Int
+	environment   map[string]runtimeValue
+	encryptionKey []byte
 }
 
 // NewInterpreter creates an interpreter with an empty environment.
 func NewInterpreter() *Interpreter {
-	return &Interpreter{environment: make(map[string]*big.Int)}
+	return &Interpreter{environment: make(map[string]runtimeValue)}
+}
+
+// NewInterpreterWithKey creates an interpreter that can use encrypt and decrypt.
+// The key must be a 32-byte AES-256 key and is copied for the interpreter.
+func NewInterpreterWithKey(key []byte) (*Interpreter, error) {
+	if err := crypt.ValidateKey(key); err != nil {
+		return nil, err
+	}
+	return &Interpreter{
+		environment:   make(map[string]runtimeValue),
+		encryptionKey: append([]byte(nil), key...),
+	}, nil
 }
 
 // RunLine evaluates one Peace statement and writes print results to out.
@@ -123,7 +140,7 @@ func (i *Interpreter) RunLine(line string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintln(out, value.String())
+		_, err = fmt.Fprintln(out, value.string())
 		return err
 	}
 
@@ -156,11 +173,13 @@ func (i *Interpreter) setVariable(statement string) error {
 	}
 
 	expression := strings.TrimSpace(statement[equal+1:])
-	if annotation := strings.LastIndex(expression, ": type "); annotation >= 0 {
+	declaredType := ""
+	if annotation := typeAnnotationIndex(expression); annotation >= 0 {
 		typeName := strings.TrimSpace(expression[annotation+len(": type "):])
-		if typeName != "integer" {
+		if typeName != "integer" && typeName != "string" {
 			return fmt.Errorf("Peace: unsupported type: %s", typeName)
 		}
+		declaredType = typeName
 		expression = strings.TrimSpace(expression[:annotation])
 	}
 	if expression == "" {
@@ -171,34 +190,94 @@ func (i *Interpreter) setVariable(statement string) error {
 	if err != nil {
 		return err
 	}
-
-	i.environment[name] = new(big.Int).Set(value)
+	if declaredType != "" && value.typeName() != declaredType {
+		return fmt.Errorf("Peace: value for %s has type %s, want %s", name, value.typeName(), declaredType)
+	}
+	i.environment[name] = value.clone()
 	return nil
 }
 
-func (i *Interpreter) evaluateExpression(text string) (*big.Int, error) {
-	parser := expressionParser{input: text, environment: i.environment}
+func typeAnnotationIndex(expression string) int {
+	annotation := -1
+	depth := 0
+	inString := false
+	escaped := false
+	for position := 0; position < len(expression); position++ {
+		ch := expression[position]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+
+		switch ch {
+		case '"':
+			inString = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth == 0 && strings.HasPrefix(expression[position:], ": type ") {
+			annotation = position
+		}
+	}
+	return annotation
+}
+
+func (i *Interpreter) evaluateExpression(text string) (runtimeValue, error) {
+	parser := expressionParser{input: text, environment: i.environment, encryptionKey: i.encryptionKey}
 	value, err := parser.parse()
 	if err != nil {
-		return nil, fmt.Errorf("Peace: invalid expression: %s: %w", text, err)
+		return runtimeValue{}, fmt.Errorf("Peace: invalid expression: %w", err)
 	}
 	parser.skipWhitespace()
 	if parser.position != len(parser.input) {
-		return nil, fmt.Errorf("Peace: invalid expression: unexpected input %q", parser.input[parser.position:])
+		return runtimeValue{}, errors.New("Peace: invalid expression: unexpected trailing input")
 	}
 	return value, nil
 }
 
-type expressionParser struct {
-	input       string
-	position    int
-	environment map[string]*big.Int
+type runtimeValue struct {
+	kind    string
+	integer *big.Int
+	text    string
 }
 
-func (p *expressionParser) parse() (*big.Int, error) {
+func (v runtimeValue) typeName() string {
+	return v.kind
+}
+
+func (v runtimeValue) string() string {
+	if v.kind == "integer" {
+		return v.integer.String()
+	}
+	return v.text
+}
+
+func (v runtimeValue) clone() runtimeValue {
+	if v.kind == "integer" {
+		return runtimeValue{kind: v.kind, integer: new(big.Int).Set(v.integer)}
+	}
+	return v
+}
+
+type expressionParser struct {
+	input         string
+	position      int
+	environment   map[string]runtimeValue
+	encryptionKey []byte
+}
+
+func (p *expressionParser) parse() (runtimeValue, error) {
 	p.skipWhitespace()
 	if p.position >= len(p.input) {
-		return nil, errors.New("expected expression")
+		return runtimeValue{}, errors.New("expected expression")
 	}
 
 	switch ch := p.input[p.position]; {
@@ -206,50 +285,55 @@ func (p *expressionParser) parse() (*big.Int, error) {
 		p.position++
 		p.skipWhitespace()
 		if p.position >= len(p.input) {
-			return nil, errors.New("expected binary operator")
+			return runtimeValue{}, errors.New("expected binary operator")
 		}
 
 		op := p.input[p.position]
 		if !isBinaryOperator(op) {
-			return nil, fmt.Errorf("unsupported operator: %q", op)
+			return runtimeValue{}, fmt.Errorf("unsupported operator: %q", op)
 		}
 		p.position++
 
 		left, err := p.parse()
 		if err != nil {
-			return nil, err
+			return runtimeValue{}, err
 		}
 		right, err := p.parse()
 		if err != nil {
-			return nil, err
+			return runtimeValue{}, err
 		}
 		p.skipWhitespace()
 		if p.position >= len(p.input) || p.input[p.position] != ')' {
-			return nil, errors.New("expected `)`")
+			return runtimeValue{}, errors.New("expected `)`")
 		}
 		p.position++
 
+		if left.kind != "integer" || right.kind != "integer" {
+			return runtimeValue{}, fmt.Errorf("operator %q requires integer operands, got %s and %s", op, left.kind, right.kind)
+		}
 		switch op {
 		case '+':
-			return new(big.Int).Add(left, right), nil
+			return runtimeValue{kind: "integer", integer: new(big.Int).Add(left.integer, right.integer)}, nil
 		case '-':
-			return new(big.Int).Sub(left, right), nil
+			return runtimeValue{kind: "integer", integer: new(big.Int).Sub(left.integer, right.integer)}, nil
 		case '*':
-			return new(big.Int).Mul(left, right), nil
+			return runtimeValue{kind: "integer", integer: new(big.Int).Mul(left.integer, right.integer)}, nil
 		case '/':
-			if right.Sign() == 0 {
-				return nil, errors.New("division by zero")
+			if right.integer.Sign() == 0 {
+				return runtimeValue{}, errors.New("division by zero")
 			}
-			return new(big.Int).Quo(left, right), nil
+			return runtimeValue{kind: "integer", integer: new(big.Int).Quo(left.integer, right.integer)}, nil
 		default:
-			return nil, fmt.Errorf("unsupported operator: %q", op)
+			return runtimeValue{}, fmt.Errorf("unsupported operator: %q", op)
 		}
+	case ch == '"':
+		return p.parseString()
 	case ch == '-' || isDigit(ch):
 		start := p.position
 		if ch == '-' {
 			p.position++
 			if p.position >= len(p.input) || !isDigit(p.input[p.position]) {
-				return nil, errors.New("expected digits after `-`")
+				return runtimeValue{}, errors.New("expected digits after `-`")
 			}
 		}
 		for p.position < len(p.input) && isDigit(p.input[p.position]) {
@@ -257,9 +341,9 @@ func (p *expressionParser) parse() (*big.Int, error) {
 		}
 		value, ok := new(big.Int).SetString(p.input[start:p.position], 10)
 		if !ok {
-			return nil, errors.New("invalid integer")
+			return runtimeValue{}, errors.New("invalid integer")
 		}
-		return value, nil
+		return runtimeValue{kind: "integer", integer: value}, nil
 	case isIdentifierStart(ch):
 		start := p.position
 		p.position++
@@ -267,14 +351,69 @@ func (p *expressionParser) parse() (*big.Int, error) {
 			p.position++
 		}
 		name := p.input[start:p.position]
+		p.skipWhitespace()
+		if p.position < len(p.input) && p.input[p.position] == '(' {
+			return p.parseCall(name)
+		}
 		value, ok := p.environment[name]
 		if !ok {
-			return nil, fmt.Errorf("undefined variable: %s", name)
+			return runtimeValue{}, fmt.Errorf("undefined variable: %s", name)
 		}
-		return new(big.Int).Set(value), nil
+		return value.clone(), nil
 	default:
-		return nil, fmt.Errorf("unexpected character %q", ch)
+		return runtimeValue{}, fmt.Errorf("unexpected character %q", ch)
 	}
+}
+
+func (p *expressionParser) parseString() (runtimeValue, error) {
+	start := p.position
+	for position := start + 1; position < len(p.input); position++ {
+		switch p.input[position] {
+		case '\\':
+			position++
+		case '"':
+			value, err := strconv.Unquote(p.input[start : position+1])
+			if err != nil {
+				return runtimeValue{}, fmt.Errorf("invalid string literal: %w", err)
+			}
+			p.position = position + 1
+			return runtimeValue{kind: "string", text: value}, nil
+		}
+	}
+	return runtimeValue{}, errors.New("unterminated string literal")
+}
+
+func (p *expressionParser) parseCall(name string) (runtimeValue, error) {
+	p.position++
+	argument, err := p.parse()
+	if err != nil {
+		return runtimeValue{}, err
+	}
+	p.skipWhitespace()
+	if p.position >= len(p.input) || p.input[p.position] != ')' {
+		return runtimeValue{}, fmt.Errorf("%s expects exactly one argument", name)
+	}
+	p.position++
+	if name != "encrypt" && name != "decrypt" {
+		return runtimeValue{}, fmt.Errorf("unknown function: %s", name)
+	}
+	if argument.kind != "string" {
+		return runtimeValue{}, fmt.Errorf("%s expects a string, got %s", name, argument.kind)
+	}
+	if len(p.encryptionKey) == 0 {
+		return runtimeValue{}, fmt.Errorf("%s requires an encryption key; create the interpreter with NewInterpreterWithKey", name)
+	}
+
+	var result string
+	if name == "encrypt" {
+		result, err = crypt.Encrypt(argument.text, p.encryptionKey)
+	} else {
+		result, err = crypt.Decrypt(argument.text, p.encryptionKey)
+	}
+	if err != nil {
+		return runtimeValue{}, fmt.Errorf("%s failed: %w", name, err)
+	}
+	return runtimeValue{kind: "string", text: result}, nil
 }
 
 func (p *expressionParser) skipWhitespace() {
@@ -365,7 +504,11 @@ func (i *Interpreter) RunREPL(in io.Reader, out, errOut io.Writer) error {
 }
 
 func main() {
-	interpreter := NewInterpreter()
+	interpreter, err := newInterpreterFromEnvironment()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
 	switch len(os.Args) {
 	case 1:
 		if err := interpreter.RunREPL(os.Stdin, os.Stdout, os.Stderr); err != nil {
@@ -381,4 +524,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [file.peace]\n", os.Args[0])
 		os.Exit(2)
 	}
+}
+
+func newInterpreterFromEnvironment() (*Interpreter, error) {
+	encodedKey, exists := os.LookupEnv("PEACE_ENCRYPTION_KEY")
+	if !exists {
+		return NewInterpreter(), nil
+	}
+	key, err := base64.StdEncoding.DecodeString(encodedKey)
+	if err != nil {
+		return nil, errors.New("PEACE_ENCRYPTION_KEY must be base64-encoded AES-256 key material")
+	}
+	return NewInterpreterWithKey(key)
 }

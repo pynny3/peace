@@ -1,0 +1,29 @@
+# Open an issue
+
+Thanks for helping improve Peace. You can write in any language. Short and
+simple is fine; leave a section blank if you are not sure.
+
+## What is this about?
+
+Choose one:
+
+- [ ] Something is not working (use `bag_report.md` if it is a bug)
+- [ ] An idea for a new feature
+- [ ] A question or something that is unclear
+- [ ] Documentation
+- [ ] Something else
+
+## What would you like to tell us?
+
+Describe the problem, question, or idea. For example: “I expected the example
+program to print 15, but it printed 10.”
+
+## What would you like to happen?
+
+If you have an idea for a solution, describe it here. It is okay if you do not
+know how to fix it.
+
+## Extra details (optional)
+
+Add a small example, a link, or any other detail that may help us understand.
+Do not include passwords, encryption keys, or private data.
